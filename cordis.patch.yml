@@ -1,0 +1,5 @@
+# SideAsk is a Client-only bundle. The Host row contributes inventory metadata;
+# the browser entry contributes the quote action, shortcut, and floating chat.
+- insert:
+    - id: sideask
+      name: dsh-sideask

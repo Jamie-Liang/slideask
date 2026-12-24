@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "摘问 · SideAsk",
+    "description": "Select a passage in a conversation and click “Ask aside” in the floating text menu to ask about it in an independent floating side chat. Each first ask creates a new persistent session that stays in the session list for follow-ups; the original history, context, and draft are never modified. Press Ctrl+Alt+Q (⌘⌥Q on macOS) to hide or summon the current side chat. The first prompt sends only the excerpt and your question by default. Turning on “Include original conversation text” attaches the original user and assistant text as of sending time to that first prompt only, excluding tool calls, reasoning, and system prompts. The window floats inside DSH; it is not a second operating-system window."
+  }
+}
