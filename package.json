@@ -1,8 +1,9 @@
 {
   "name": "dsh-sideask",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "private": true,
   "description": "摘问 · SideAsk — quote a passage and ask in an independent floating side chat without touching the original conversation.",
+  "description": "摘问 · SideAsk — quote a passage and ask in an independent floating side chat with its own history and Workspace.",
   "license": "MIT",
   "type": "module",
   "exports": {
@@ -24,13 +25,15 @@
     "test/load-client.cjs",
     "test/core.test.cjs",
     "test/controller.test.cjs",
-    "test/apply.test.cjs"
+    "test/apply.test.cjs",
+    "test/host.test.cjs",
+    "test/ui.test.cjs"
   ],
   "engines": {
     "dsh": "^0.3.0-rc.5"
   },
   "scripts": {
-    "test": "node --test test/core.test.cjs test/controller.test.cjs test/apply.test.cjs"
+    "test": "node --test test/core.test.cjs test/controller.test.cjs test/apply.test.cjs test/host.test.cjs test/ui.test.cjs"
   },
   "dsh": {
     "bundle": {
@@ -47,7 +50,8 @@
         "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-client-ui-chat",
         "@deepseek-ai/dsh-client-ui-renderer",
-        "@deepseek-ai/dsh-client-ui-session"
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-api-workspace-controller"
       ]
     }
   }

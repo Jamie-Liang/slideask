@@ -24,7 +24,7 @@ function loadClient(options = {}) {
   vm.runInContext(source, sandbox, { filename: 'client.js' })
   const definition = sandbox.window.__definition
   if (!definition || definition.id !== 'dsh-sideask') throw new Error('unexpected module registration')
-  const react = {
+  const react = options.react ?? {
     Fragment: Symbol('Fragment'),
     useCallback() {}, useEffect() {}, useLayoutEffect() {}, useMemo() {}, useRef() {}, useState() {},
     useSyncExternalStore() {}, createElement() { return null },

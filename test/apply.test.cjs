@@ -5,7 +5,7 @@ const { loadClient, createMemoryStorage } = require('./load-client.cjs')
 function plain(value) { return JSON.parse(JSON.stringify(value)) }
 
 /** Verify the outward registration contract against observed DSH slot/shortcut services. */
-test('apply registers the quote action, overlay, footer, shortcut, styles, and cleans up', () => {
+test('apply registers only the quote action, the in-window overlay, footer and shortcut; no native sidebar or main panel', () => {
   const appended = []
   const fakeStyle = { setAttribute() {}, textContent: '', remove() { appended.pop() } }
   const document = { head: { appendChild(node) { appended.push(node) } }, createElement() { return fakeStyle } }
@@ -19,7 +19,7 @@ test('apply registers the quote action, overlay, footer, shortcut, styles, and c
     slots: {
       inject(name, callback) { registrations.push(['inject', name]); return callback() },
       register(options) {
-        registrations.push(['register', plain({ name: options.name, id: options.id ?? null, order: options.order ?? null, priority: options.priority ?? null, locale: options.locale ?? null, children: options.children ?? null, selectKind: typeof options.select })])
+        registrations.push(['register', plain({ name: options.name, id: options.id ?? null, key: options.key ?? null, order: options.order ?? null, priority: options.priority ?? null, locale: options.locale ?? null, children: options.children ?? null, selectKind: typeof options.select })])
         return () => {}
       },
     },
@@ -29,10 +29,11 @@ test('apply registers the quote action, overlay, footer, shortcut, styles, and c
       register(definition) { shortcut.def = definition; return () => { shortcut.def = null } },
     },
     sessions: {
-      list: { getSnapshot: () => ({ ids: [], byId: {} }) },
+      list: { getSnapshot: () => ({ ids: [], byId: {}, phase: 'ready' }), subscribe: () => { registrations.push(['subscribe', 'sessions']); return () => {} } },
       retain() { throw new Error('must not retain at startup') },
     },
-    remote: { session: {} },
+    remote: { session: {}, models: { catalog: async () => ({ ok: true, value: { default: null, groups: [] } }) } },
+    workspaces: { list: { getSnapshot: () => ({ items: [], phase: 'ready' }), subscribe: () => () => {} } },
   }
   plugin.apply(ctx)
   assert.equal(appended.length, 1)
@@ -56,9 +57,15 @@ test('apply registers the quote action, overlay, footer, shortcut, styles, and c
   assert.equal(typeof shortcut.def.label, 'function')
   const kinds = registrations.filter(x => x[0] === 'register').map(x => x[1])
   assert.equal(kinds.length, 3)
-  assert.deepEqual(kinds[0], { name: 'conversation.chat.selection-actions', id: 'sideask.open', order: 20, priority: null, locale: 'sideask', children: null, selectKind: 'undefined' })
-  assert.deepEqual(kinds[1], { name: 'shell.overlay', id: 'sideask.overlay', order: 20, priority: null, locale: 'sideask', children: { 'sideask.window': { kind: 'single', scope: 'session' } }, selectKind: 'undefined' })
-  assert.deepEqual(kinds[2], { name: 'sidebar.footer.action', id: 'sideask.footer', order: 10, priority: null, locale: 'sideask', children: null, selectKind: 'undefined' })
+  assert.deepEqual(kinds[0], { name: 'conversation.chat.selection-actions', id: 'sideask.open', key: null, order: 20, priority: null, locale: 'sideask', children: null, selectKind: 'undefined' })
+  assert.deepEqual(kinds[1], { name: 'shell.overlay', id: 'sideask.overlay', key: null, order: 20, priority: null, locale: 'sideask', children: { 'sideask.window': { kind: 'single', scope: 'session' } }, selectKind: 'undefined' })
+  assert.deepEqual(kinds[2], { name: 'sidebar.footer.action', id: 'sideask.footer', key: null, order: 10, priority: null, locale: 'sideask', children: null, selectKind: 'undefined' })
+  assert.deepEqual(registrations.filter(x => x[0] === 'inject').map(x => x[1]), [
+    'conversation.chat.selection-actions', 'shell.overlay', 'sidebar.footer.action',
+  ])
+  assert.equal(registrations.some(x => x[0] === 'register' && (x[1].name === 'main' || x[1].name === 'sidebar.panellist')), false)
+  assert.equal(appended[0].textContent.includes('.sa-sidebar'), true)
+  assert.equal(appended[0].textContent.includes('.sa-modelInline'), true)
   assert.deepEqual(registrations.filter(x => x[0] === 'locale'), [['locale', 'sideask', ['zh', 'en']]])
   // Every callback disposer runs cleanly; the controller's in-flight abort and reference paths are covered elsewhere.
   for (const dispose of disposers) { try { dispose() } catch (error) { if (!/aborted|disposed/.test(String(error))) throw error } }

@@ -9,19 +9,49 @@ function deferred() {
   return { promise, resolve, reject }
 }
 
+function modelCatalog(overrides = {}) {
+  return {
+    default: { provider: 'test-provider', model: 'flash-1', reasoningEffort: 'high' },
+    routableProviders: ['test-provider'],
+    groups: [{ id: 'test-provider', name: 'Test Provider', models: [{
+      id: 'flash-1', name: 'Test Flash',
+      reasoning: { defaultEffort: 'low', efforts: [
+        { id: 'low', name: 'Low' }, { id: 'high', name: 'High' }, { id: 'max', name: 'Max' },
+      ] },
+    }, {
+      id: 'plain-1', name: 'Plain Model',
+    }] }],
+    failures: [],
+    ...overrides,
+  }
+}
+
 /** A small public-API fixture. No Harness Client package is imported or emulated. */
-function harness({ stored = {}, failSource = false, failCreate = false, failPrompt = false, running = false, sourcePages = {} } = {}) {
-  const plugin = loadClient({ window: { localStorage: createMemoryStorage(stored), setTimeout, clearTimeout } })
+function harness({
+  stored = {}, storage = createMemoryStorage(stored), failSource = false, failCreate = false,
+  failPrompt = false, running = false, sourcePages = {}, catalog = modelCatalog(),
+  failCatalog = false, overrideCatalog = null,
+  workspace = { workspaceId: 'ws-sideask', path: 'D:\\Users\\test\\.dsh\\dsh-sideask-workspace', title: '摘问' },
+  timers = { setTimeout, clearTimeout },
+} = {}) {
+  const plugin = loadClient({ window: { localStorage: storage, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout } })
   const state = {
     calls: [], creates: [], prompts: [], cancels: [], renames: [], releases: [], sourceHistory: [],
     next: 0, refs: [], rows: null, running, answer: deferred(), promptGate: null,
+    modelCalls: 0, catalog, workspace: JSON.parse(JSON.stringify(workspace)),
+    workspaceListeners: new Set(),
   }
+  state.emitWorkspace = () => { for (const listener of [...state.workspaceListeners]) listener() }
   const row = (sessionId, title, cwd = 'D:\\work') => ({ id: sessionId, title, displayTitle: title, cwd, running: false, removed: false, retainedBy: {}, blank: false })
   state.rows = {
     'source-A': row('source-A', '原对话 A'),
     'source-B': row('source-B', '原对话 B'),
     'saved-side': row('saved-side', '保存的旧侧问'),
   }
+  state.listeners = new Set()
+  state.emitList = () => { for (const listener of [...state.listeners]) listener() }
+  let failPromptNow = failPrompt
+  let failCatalogNow = failCatalog
   const bindings = new Map()
   const snapshots = new Map()
   const faceFor = (sessionId) => {
@@ -32,11 +62,15 @@ function harness({ stored = {}, failSource = false, failCreate = false, failProm
         sessionId,
         session: {
           getSnapshot: () => snapshots.get(sessionId),
-          rename: async (title) => { state.renames.push([sessionId, title]); return { ok: true, value: { title } } },
+          rename: async (title) => {
+            state.renames.push([sessionId, title])
+            if (state.rows[sessionId]) state.rows[sessionId].title = title
+            return { ok: true, value: { title } }
+          },
           prompt: async (content, mode) => {
             state.prompts.push({ sessionId, content, mode })
             if (state.promptGate) await state.promptGate.promise
-            if (failPrompt) return { ok: false, error: { rpcError: { message: 'provider refused prompt' } } }
+            if (failPromptNow) return { ok: false, error: { rpcError: { message: 'provider refused prompt' } } }
             return { ok: true, value: { accepted: true } }
           },
           cancel: async () => { state.cancels.push(sessionId); return { ok: true, value: { accepted: true } } },
@@ -48,19 +82,15 @@ function harness({ stored = {}, failSource = false, failCreate = false, failProm
   const ctx = {
     locale: {
       bind: () => (key, params = {}) => {
-        const copy = {
-          'action.label': '摘问', 'error.empty': '请先输入问题。', 'error.busy': '正在准备本次摘问，请稍候。',
-          'error.send': '发送失败：{message}', 'error.create': '无法创建独立会话：{message}。你的问题仍保留，可重试。',
-          'error.history': '没能读取原对话正文：{message}。未发送任何内容，可关闭此开关后重试。',
-          'error.open': '无法打开侧问会话：{message}', 'error.cancel': '停止失败：{message}',
-          'notice.readSelection': '没能读取所选文字，请重新选择。',
-          'confirm.title': '当前摘问还没发送', 'session.titlePrefix': '摘问 · ', 'history.user': '用户', 'history.assistant': '助手',
-        }
+        const copy = plugin.__internals.zh
         return (copy[key] || key).replace(/\{(\w+)\}/g, (_, name) => String(params[name] ?? ''))
       },
     },
     sessions: {
-      list: { getSnapshot: () => ({ ids: Object.keys(state.rows), byId: state.rows }) },
+      list: {
+        getSnapshot: () => ({ ids: Object.keys(state.rows), byId: state.rows, phase: 'ready' }),
+        subscribe: (listener) => { state.listeners.add(listener); return () => { state.listeners.delete(listener) } },
+      },
       retain: (id, options) => {
         state.calls.push(['retain', id, options])
         const ref = { sessionId: id, ready: Promise.resolve(faceFor(id)), release: () => { state.releases.push(id) } }
@@ -73,10 +103,25 @@ function harness({ stored = {}, failSource = false, failCreate = false, failProm
         if (failCreate) throw new Error('create endpoint unreachable')
         const id = `side-${++state.next}`
         state.rows[id] = row(id, '摘问 · 新会话', options.cwd)
+        if (options.workspaceId && options.workspaceId === state.workspace?.workspaceId) state.rows[id].workspaceId = options.workspaceId
         return id
       },
     },
+    workspaces: {
+      list: {
+        getSnapshot: () => ({ items: state.workspace && state.workspace.visible !== false ? [state.workspace] : [], phase: 'ready', state: 'idle', error: null }),
+        subscribe: (listener) => { state.workspaceListeners.add(listener); return () => { state.workspaceListeners.delete(listener) } },
+      },
+    },
     remote: {
+      models: {
+        catalog: async () => {
+          state.modelCalls += 1
+          if (state.overrideCatalog) return state.overrideCatalog()
+          if (overrideCatalog) return overrideCatalog()
+          return failCatalogNow ? { ok: false, error: { message: 'provider list failed' } } : { ok: true, value: state.catalog }
+        },
+      },
       session: {
         events: async (request) => {
           state.sourceHistory.push(request)
@@ -88,11 +133,17 @@ function harness({ stored = {}, failSource = false, failCreate = false, failProm
     },
   }
   const controller = plugin.__internals.createController(ctx)
-  return { controller, state, ctx }
+  controller.start()
+  return {
+    controller, state, ctx, storage,
+    setFailPrompt(value) { failPromptNow = value },
+    setFailCatalog(value) { failCatalogNow = value },
+  }
 }
 
 function text(controller) { return controller.getSnapshot().view.draft }
 const flush = () => new Promise(resolve => setImmediate(resolve))
+const plain = value => JSON.parse(JSON.stringify(value))
 
 test('default first ask sends only excerpt and question into a fresh session, never touching source', async () => {
   const { controller, state } = harness()
@@ -113,7 +164,7 @@ test('default first ask sends only excerpt and question into a fresh session, ne
   assert.equal(snap.view.firstSent, true)
   assert.equal(snap.view.sessionId, 'side-1')
   assert.equal(snap.view.draft, '')
-  assert.deepEqual(JSON.parse(JSON.stringify(state.creates)), [{ cwd: 'D:\\work' }])
+  assert.deepEqual(JSON.parse(JSON.stringify(state.creates)), [{ workspaceId: 'ws-sideask' }])
   assert.deepEqual(JSON.parse(JSON.stringify(state.sourceHistory)), [])
   assert.equal(state.prompts.length, 1)
   assert.equal(state.prompts[0].sessionId, 'side-1')
@@ -365,6 +416,30 @@ test('restored last side session is not opened or retained on startup and can be
   assert.equal(state.releases.length, 1)
 })
 
+test('the last accepted v0.1 side Session is adopted into history without a fabricated model or duplicate record', () => {
+  const prefs = {
+    version: 1, includeHistory: false,
+    current: { sessionId: 'saved-side', sourceSessionId: 'source-A', sourceTitle: '原对话 A' },
+    windowPosition: null,
+  }
+  const storage = createMemoryStorage({ 'dsh.sideask.preferences.v1': JSON.stringify(prefs) })
+  const { controller, state } = harness({ storage })
+  const saved = JSON.parse(storage.getItem('dsh.sideask.history.v1'))
+  assert.equal(saved.version, 1)
+  assert.deepEqual(saved.items, [{ sessionId: 'saved-side' }], 'the old registry had no model metadata; do not invent one')
+  assert.deepEqual(plain(controller.getSnapshot().historyRows.map(row => row.sessionId)), ['saved-side'])
+  assert.equal(controller.getSnapshot().historyRows[0].model, null)
+  assert.deepEqual(plain(controller.getSnapshot().historyRows.map(row => row.title)), ['保存的旧侧问'], 'the live Session title is used even without our prefix')
+  assert.equal(state.calls.length, 0, 'migration does not open or retain the Session')
+  // Reopening a controller against the migrated storage does not duplicate it.
+  controller.dispose()
+  const second = harness({ storage })
+  const again = JSON.parse(storage.getItem('dsh.sideask.history.v1'))
+  assert.deepEqual(again.items, [{ sessionId: 'saved-side' }])
+  assert.equal(second.controller.getSnapshot().historyRows.length, 1)
+  second.controller.dispose()
+})
+
 test('a sent Session cannot be silently reused or have its fields hijacked by a new excerpt', async () => {
   const { controller, state } = harness()
   controller.openWithQuote('source-A', '第一段')
@@ -438,7 +513,7 @@ test('unfinished history pagination with no next cursor fails rather than silent
   c.setHistory(true)
   c.setDraft('question')
   await c.sendDraft()
-  assert.match(c.getSnapshot().view.error, /history pagination ended early/u)
+  assert.match(c.getSnapshot().view.error, /history\.paginationEnded/u)
   assert.equal(c.getSnapshot().view.draft, 'question')
   assert.equal(creates, 0)
   assert.equal(prompts, 0)
@@ -472,4 +547,309 @@ test('dispose aborts an in-flight history read without creating a Session or sen
   gate.resolve({ ok: false, error: { message: 'aborted' } })
   await sending
   assert.equal(creates, 0)
+})
+
+test('draft displays the live default model and named reasoning effort without injecting it into the prompt', async () => {
+  const { controller, state } = harness()
+  controller.openWithQuote('source-A', '摘录原文')
+  assert.equal(controller.getModelFor(controller.getSnapshot().view), null, 'not invented before the catalog arrives')
+  await controller.reloadModels()
+  let snap = controller.getSnapshot()
+  assert.equal(snap.modelStatus, 'ready')
+  assert.equal(state.modelCalls, 1)
+  assert.equal(state.creates.length, 0)
+  assert.equal(state.prompts.length, 0)
+  const info = controller.getModelFor(snap.view)
+  assert.equal(info.modelId, 'flash-1')
+  assert.equal(info.modelName, 'Test Flash')
+  assert.equal(info.providerName, 'Test Provider')
+  assert.equal(info.effortId, 'high')
+  assert.equal(info.effortName, 'High')
+  assert.equal('Test Flash' in snap.view || 'High' in snap.view, false, 'model fields stay metadata, not extra text')
+  controller.setDraft('只发问题和摘录')
+  await controller.sendDraft()
+  snap = controller.getSnapshot()
+  assert.equal(snap.view.firstSent, true)
+  assert.equal(state.modelCalls, 2, 'the catalog is re-read at send time to reflect a changed default')
+  assert.equal(state.prompts[0].content[0].text, '> 摘录原文\n\n只发问题和摘录')
+  assert.equal(snap.view.model.modelName, 'Test Flash')
+  assert.equal(snap.view.model.effortName, 'High')
+  assert.equal('selectModel' in state, false, 'display never changes the model')
+  assert.deepEqual(plain(controller.getModelFor(snap.view)), plain(snap.view.model), 'accepted first-send display is the frozen recorded target')
+})
+
+test('accepted first send registers only the owned Session, saves model metadata, and reflects live list updates', async () => {
+  const { controller, state, storage } = harness()
+  controller.start()
+  controller.openWithQuote('source-A', '摘录原文-不得写入历史登记的唯一标记')
+  controller.setDraft('首问')
+  await controller.sendDraft()
+  let snap = controller.getSnapshot()
+  const saved = JSON.parse(storage.getItem('dsh.sideask.history.v1'))
+  assert.equal(saved.version, 1)
+  assert.equal(saved.items.length, 1)
+  assert.equal(saved.items[0].sessionId, 'side-1')
+  assert.equal(saved.items[0].title, '摘问 · 首问')
+  assert.equal(saved.items[0].model.modelName, 'Test Flash')
+  assert.equal(saved.items[0].model.effortName, 'High')
+  assert.equal(JSON.stringify(saved).includes('不得写入历史登记的唯一标记'), false, 'registry never stores excerpts or source history')
+  assert.deepEqual(Object.keys(saved.items[0]).sort(), ['model', 'sessionId', 'title'], 'only ownership, its title, and model metadata are recorded')
+  assert.deepEqual(plain(snap.historyRows.map(row => row.sessionId)), ['side-1'])
+  assert.equal(snap.historyRows[0].shortTitle, '首问')
+  state.rows['side-1'].updatedAt = 40
+  state.rows['side-1'].title = '摘问 · 自动重命名'
+  state.rows['user-x'] = { ...state.rows['source-B'], id: 'user-x', title: '摘问 · 普通用户会话', updatedAt: 500 }
+  state.emitList()
+  snap = controller.getSnapshot()
+  assert.deepEqual(plain(snap.historyRows.map(row => row.sessionId)), ['side-1'])
+  assert.equal(snap.historyRows[0].shortTitle, '自动重命名')
+  delete state.rows['side-1']
+  state.emitList()
+  assert.equal(controller.getSnapshot().historyRows.length, 0, 'removed Host Sessions disappear without deleting registry ownership')
+  assert.equal(JSON.parse(storage.getItem('dsh.sideask.history.v1')).items.length, 1)
+  controller.dispose()
+})
+
+test('failed creates and rejected prompts never appear as owned history; retry records once accepted', async () => {
+  const { controller, state, storage, setFailPrompt } = harness({ failPrompt: true })
+  controller.start()
+  controller.openWithQuote('source-A', '摘录')
+  controller.setDraft('失败重试')
+  await controller.sendDraft()
+  assert.equal(state.prompts.length, 1)
+  assert.equal(controller.getSnapshot().historyRows.length, 0)
+  assert.equal(storage.getItem('dsh.sideask.history.v1'), null)
+  assert.equal(controller.getSnapshot().view.model.modelName, 'Test Flash')
+  assert.equal(controller.getSnapshot().view.sessionId, 'side-1')
+  setFailPrompt(false)
+  await controller.sendDraft()
+  assert.equal(state.creates.length, 1, 'retry reuses the same blank Session')
+  assert.equal(state.prompts.length, 2)
+  assert.equal(state.prompts[1].sessionId, 'side-1')
+  assert.equal(state.prompts[1].content[0].text, state.prompts[0].content[0].text)
+  assert.equal(state.renames.length, 2)
+  const saved = JSON.parse(storage.getItem('dsh.sideask.history.v1'))
+  assert.equal(saved.items.length, 1)
+  assert.equal(saved.items[0].sessionId, 'side-1')
+  assert.deepEqual(plain(controller.getSnapshot().historyRows.map(row => row.sessionId)), ['side-1'])
+  // Another failed attempt against the already-owned Session never removes it or overwrites its model metadata.
+  controller.startFresh()
+  setFailPrompt(true)
+  controller.setDraft('不相关的失败首问')
+  await controller.sendDraft()
+  assert.equal(JSON.parse(storage.getItem('dsh.sideask.history.v1')).items.length, 1)
+  assert.deepEqual(plain(controller.getSnapshot().historyRows.map(row => row.sessionId)), ['side-1'])
+})
+
+test('model catalog failure is non-blocking for drafting and retryable; unresolved targets are shown honestly', async () => {
+  const { controller, state, setFailCatalog } = harness({ failCatalog: true })
+  controller.openWithQuote('source-A', '摘录')
+  await controller.reloadModels()
+  assert.equal(controller.getSnapshot().modelStatus, 'error')
+  assert.equal(controller.getModelFor(controller.getSnapshot().view), null)
+  assert.equal(controller.getSnapshot().view.error, null)
+  controller.setDraft('问题仍可输入')
+  assert.equal(state.prompts.length, 0)
+  setFailCatalog(false)
+  let retries = 0
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  state.overrideCatalog = async () => { retries += 1; await gate; return { ok: true, value: state.catalog } }
+  controller.retryModels()
+  controller.retryModels()
+  await flush()
+  assert.equal(controller.getSnapshot().modelStatus, 'loading')
+  assert.equal(retries, 1, 'a retry in progress is not duplicated')
+  assert.equal(state.prompts.length, 0)
+  release()
+  await flush(); await flush()
+  assert.equal(controller.getSnapshot().modelStatus, 'ready')
+  assert.equal(controller.getModelFor(controller.getSnapshot().view).modelName, 'Test Flash')
+  assert.equal(state.prompts.length, 0, 'fetching display metadata never sends')
+  const healthy = harness()
+  healthy.controller.openWithQuote('source-A', '摘录')
+  await healthy.controller.reloadModels()
+  healthy.state.catalog = modelCatalog({ default: { provider: 'r', model: 'not-listed' } })
+  await healthy.controller.reloadModels()
+  const unknown = healthy.controller.getModelFor(healthy.controller.getSnapshot().view)
+  assert.equal(unknown.modelName, 'not-listed')
+  assert.equal(unknown.reasoningAvailable, null)
+  assert.equal(healthy.controller.getSnapshot().view.draft, '')
+  assert.equal(healthy.state.prompts.length, 0)
+})
+
+test('a send waits for the refreshed model default before recording what the first turn targets', async () => {
+  const { controller, state, storage } = harness()
+  controller.openWithQuote('source-A', '摘录')
+  await controller.reloadModels()
+  state.catalog = modelCatalog({ default: { provider: 'test-provider', model: 'plain-1' } })
+  const gate = deferred()
+  state.overrideCatalog = async () => { await gate.promise; return { ok: true, value: state.catalog } }
+  controller.setDraft('最新选择')
+  const sending = controller.sendDraft()
+  await flush()
+  assert.equal(controller.getSnapshot().view.submitting, true)
+  assert.equal(state.creates.length, 0, 'does not create while the default is being confirmed')
+  gate.resolve()
+  await sending
+  assert.equal(state.creates.length, 1)
+  assert.equal(state.prompts.length, 1)
+  assert.equal(controller.getSnapshot().view.model.modelId, 'plain-1')
+  assert.equal(controller.getSnapshot().view.model.effortId, null)
+  assert.equal(controller.getSnapshot().view.firstSent, true)
+  const saved = JSON.parse(storage.getItem('dsh.sideask.history.v1'))
+  assert.equal(saved.items[0].model.modelId, 'plain-1')
+  assert.equal(saved.items[0].model.effortId, null)
+  assert.equal(controller.getSnapshot().view.model.modelName, 'Plain Model')
+})
+
+test('a rejected send cannot mark a draft accepted or register history; the actual resolved target is kept for retry', async () => {
+  const { controller, state, storage, setFailPrompt, setFailCatalog } = harness({ failCatalog: true })
+  controller.start()
+  controller.openWithQuote('source-A', '摘录')
+  await controller.reloadModels()
+  assert.equal(controller.getSnapshot().modelStatus, 'error')
+  assert.equal(controller.getSnapshot().view.model, undefined)
+  controller.setDraft('只输入问题')
+  setFailCatalog(false)
+  setFailPrompt(true)
+  await controller.sendDraft()
+  assert.equal(state.prompts.length, 1)
+  assert.equal(controller.getSnapshot().view.firstSent, false)
+  assert.equal(controller.getSnapshot().view.error.includes('发送失败'), true)
+  assert.equal(controller.getSnapshot().historyRows.length, 0)
+  assert.equal(storage.getItem('dsh.sideask.history.v1'), null)
+  assert.notEqual(controller.getSnapshot().view.model, null, 'the actual target resolved at send time is retained for the retry')
+  assert.equal(controller.getModelFor({ ...controller.getSnapshot().view, firstSent: false }), controller.getSnapshot().view.model)
+})
+
+test('draft shows a provider default effort when no explicit level is set, and no reasoning level for a non-reasoning model', async () => {
+  const { controller, state } = harness()
+  controller.openWithQuote('source-A', '摘录')
+  state.catalog = modelCatalog({ default: { provider: 'test-provider', model: 'flash-1' } })
+  await controller.reloadModels()
+  let info = controller.getModelFor(controller.getSnapshot().view)
+  assert.equal(info.effortId, 'low')
+  assert.equal(info.effortName, 'Low', 'model default is applied when the selection omits reasoningEffort')
+  state.catalog = modelCatalog({ default: { provider: 'test-provider', model: 'plain-1' } })
+  await controller.reloadModels()
+  info = controller.getModelFor(controller.getSnapshot().view)
+  assert.equal(info.modelName, 'Plain Model')
+  assert.equal(info.reasoningAvailable, false)
+  assert.equal(info.effortId, null)
+  assert.equal(JSON.stringify(info).includes('Low'), false)
+})
+
+test('first send joins the dedicated Workspace by id, waits briefly for registration, and never creates Ungrouped fallback', async () => {
+  const { controller, state, storage } = harness({ workspace: null })
+  controller.openWithQuote('source-A', '摘录')
+  controller.setDraft('应该进入摘问分组')
+  const sending = controller.sendDraft()
+  await flush()
+  assert.equal(state.creates.length, 0, 'still waiting for the group projection')
+  assert.equal(controller.getSnapshot().view.submitting, true)
+  state.workspace = { workspaceId: 'ws-sideask', path: 'C:\\Users\\test\\.dsh\\dsh-sideask-workspace', title: '摘问' }
+  state.emitWorkspace()
+  await sending
+  assert.deepEqual(plain(state.creates), [{ workspaceId: 'ws-sideask' }])
+  assert.equal('cwd' in state.creates[0], false, 'the Host derives cwd from the actual Workspace')
+  assert.equal(state.rows['side-1'].workspaceId, 'ws-sideask')
+  assert.equal(state.workspaceListeners.size, 0, 'wait subscription is released')
+  assert.equal(controller.getSnapshot().view.model.modelName, 'Test Flash', 'model metadata display was not broken by grouping')
+  assert.equal(state.prompts.length, 1)
+  assert.deepEqual(plain(controller.getSnapshot().historyRows.map(row => row.sessionId)), ['side-1'])
+  assert.equal(JSON.parse(storage.getItem('dsh.sideask.preferences.v1')).historyOpen, true)
+  controller.dispose()
+})
+
+test('an unresolved Workspace rejects the first send without creating an ungrouped Session, then a retry uses the resolved group', async () => {
+  const pending = new Map()
+  let nextTimer = 0
+  const timers = {
+    setTimeout(fn) { const id = ++nextTimer; pending.set(id, fn); return id },
+    clearTimeout(id) { pending.delete(id) },
+  }
+  const { controller, state } = harness({ workspace: null, timers })
+  controller.openWithQuote('source-A', '摘录')
+  controller.setDraft('不要落入未分组')
+  await controller.reloadModels()
+  const sending = controller.sendDraft()
+  await flush()
+  assert.equal(state.creates.length, 0)
+  assert.equal(pending.size, 1, 'one bounded Workspace registration wait is in flight')
+  const [timer, fire] = pending.entries().next().value
+  pending.delete(timer)
+  fire()
+  await sending
+  assert.equal(state.creates.length, 0, 'no ungrouped fallback when the Workspace cannot be located')
+  assert.equal(state.prompts.length, 0)
+  assert.equal(controller.getSnapshot().view.firstSent, false)
+  assert.equal(controller.getSnapshot().view.draft, '不要落入未分组')
+  assert.match(controller.getSnapshot().view.error, /无法定位「摘问」分组/u)
+  assert.equal(state.workspaceListeners.size, 0, 'the timed-out wait unsubscribed')
+  state.workspace = { workspaceId: 'ws-sideask', path: 'D:\\renamed-root\\dsh-sideask-workspace', title: '用户重命名了它' }
+  await controller.sendDraft()
+  assert.equal(state.creates[0].workspaceId, 'ws-sideask')
+  assert.equal(state.creates.length, 1)
+  assert.equal(state.prompts.length, 1)
+  assert.equal(controller.getSnapshot().view.firstSent, true)
+  assert.equal(state.creates[0].cwd, undefined)
+  assert.equal(pending.size, 0, 'no wait remains after retry')
+})
+
+test('in-window history navigation switches side chats, keeps ownership limited, guards dirty drafts, and preserves last view preferences', async () => {
+  const { controller, state, storage } = harness()
+  controller.openWithQuote('source-A', '旧摘录')
+  controller.setDraft('第一条')
+  await controller.sendDraft()
+  await controller.reloadModels()
+  state.catalog = modelCatalog({ default: { provider: 'test-provider', model: 'plain-1' } })
+  assert.equal(controller.getSnapshot().view.model.modelId, 'flash-1', 'accepted metadata remains the first-send snapshot')
+  controller.startFresh()
+  controller.setDraft('第二条')
+  await controller.sendDraft()
+  assert.equal(controller.getSnapshot().view.sessionId, 'side-2')
+  assert.equal(controller.getSnapshot().historyRows.length, 2)
+  // History entries are in the overlay and select existing Sessions only.
+  controller.openRecord('side-1')
+  let snap = controller.getSnapshot()
+  assert.equal(snap.open, true)
+  assert.equal(snap.view.sessionId, 'side-1')
+  assert.equal(snap.view.model.modelId, 'flash-1')
+  assert.equal(snap.view.model.modelName, 'Test Flash', 'reopened record restores its own recorded model, not the newer one')
+  assert.equal(controller.getReference().sessionId, 'side-1')
+  assert.equal(state.creates.length, 2, 'opening history creates no Session')
+  assert.equal(state.prompts.length, 2, 'opening history sends nothing')
+  assert.equal(state.sourceHistory.length, 0)
+  assert.equal(JSON.parse(storage.getItem('dsh.sideask.preferences.v1')).current.sessionId, 'side-1')
+  // A fresh controller restores that last viewed Session without opening it.
+  const restored = harness({ storage })
+  assert.equal(restored.controller.getSnapshot().open, false)
+  assert.equal(restored.controller.getSnapshot().view.sessionId, 'side-1')
+  assert.equal(restored.controller.getSnapshot().view.firstSent, true)
+  assert.equal(restored.state.calls.length, 0)
+  restored.controller.dispose()
+  // A missing or untracked id is rejected without changing the active side chat.
+  controller.openRecord('user-x')
+  assert.equal(controller.getSnapshot().view.sessionId, 'side-1')
+  assert.match(controller.getSnapshot().notice.text, /无法显示|重新打开|另起一问/u)
+  // Unsent drafts belong to the draft; history does not overwrite them.
+  controller.startFresh()
+  controller.setDraft('尚未发送，不能切走')
+  controller.openRecord('side-2')
+  snap = controller.getSnapshot()
+  assert.equal(snap.view.draft, '尚未发送，不能切走')
+  assert.equal(snap.view.sessionId, null)
+  assert.match(snap.notice.text, /尚未发送的草稿/u)
+  assert.equal(snap.pendingAsk, null)
+  controller.setDraft('')
+  assert.equal(controller.getSnapshot().notice !== null, true)
+  controller.toggleHistory()
+  assert.equal(controller.getSnapshot().historyOpen, false)
+  assert.equal(JSON.parse(storage.getItem('dsh.sideask.preferences.v1')).historyOpen, false)
+  controller.toggleHistory()
+  assert.equal(controller.getSnapshot().historyOpen, true)
+  assert.equal(controller.getSnapshot().view.draft, '')
+  controller.dispose()
+  assert.equal(JSON.parse(storage.getItem('dsh.sideask.preferences.v1')).historyOpen, true)
 })

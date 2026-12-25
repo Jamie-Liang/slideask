@@ -1,5 +1,5 @@
-# SideAsk is a Client-only bundle. The Host row contributes inventory metadata;
-# the browser entry contributes the quote action, shortcut, and floating chat.
+# The Host half creates the dedicated 摘问 Workspace; the browser half renders
+# the first-ask composer and the embedded native conversation.
 - insert:
     - id: sideask
       name: dsh-sideask
