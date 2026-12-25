@@ -1,8 +1,7 @@
 {
   "name": "dsh-sideask",
-  "version": "0.3.0",
+  "version": "0.4.2",
   "private": true,
-  "description": "摘问 · SideAsk — quote a passage and ask in an independent floating side chat without touching the original conversation.",
   "description": "摘问 · SideAsk — quote a passage and ask in an independent floating side chat with its own history and Workspace.",
   "license": "MIT",
   "type": "module",
@@ -16,6 +15,9 @@
   "files": [
     "index.js",
     "client.js",
+    "client.*.js",
+    "src/*.cjs",
+    "scripts/build-client.cjs",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
@@ -27,13 +29,18 @@
     "test/controller.test.cjs",
     "test/apply.test.cjs",
     "test/host.test.cjs",
-    "test/ui.test.cjs"
+    "test/ui.test.cjs",
+    "test/build.test.cjs",
+    "test/window.test.cjs",
+    "test/desktop-inset.test.cjs"
   ],
   "engines": {
     "dsh": "^0.3.0-rc.5"
   },
   "scripts": {
-    "test": "node --test test/core.test.cjs test/controller.test.cjs test/apply.test.cjs test/host.test.cjs test/ui.test.cjs"
+    "build": "node scripts/build-client.cjs",
+    "check:client": "node scripts/build-client.cjs --check",
+    "test": "node --test test/core.test.cjs test/controller.test.cjs test/apply.test.cjs test/host.test.cjs test/ui.test.cjs test/build.test.cjs test/window.test.cjs test/desktop-inset.test.cjs"
   },
   "dsh": {
     "bundle": {

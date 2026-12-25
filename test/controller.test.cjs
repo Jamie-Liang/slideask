@@ -205,6 +205,157 @@ test('the accepted first turn owns a retained side session and closing/reopening
   assert.equal(controller.getSnapshot().open, false)
 })
 
+function manualClock() {
+  let nextId = 0
+  const pending = new Map()
+  return {
+    pending,
+    setTimeout(fn, ms) { const id = ++nextId; pending.set(id, { fn, ms }); return id },
+    clearTimeout(id) { pending.delete(id) },
+    fire(id) { const task = pending.get(id); if (!task) throw new Error(`timer is not pending: ${id}`); pending.delete(id); task.fn() },
+  }
+}
+
+test('user-sized normal window persists its rectangle; maximize is viewport-only and Restore keeps the exact previous normal rectangle', () => {
+  const storage = createMemoryStorage({})
+  const timers = manualClock()
+  const { controller } = harness({ storage, timers })
+  controller.openWithQuote('source-A', '摘录')
+  assert.equal(controller.getSnapshot().windowMaximized, false)
+  controller.setWindowPosition({ x: 252, y: 104 })
+  controller.setWindowBounds({ x: 212, y: 114, width: 690, height: 579 })
+  assert.deepEqual(plain(controller.getWindowState()), { bounds: { x: 212, y: 114, width: 690, height: 579 }, position: { x: 212, y: 114 }, maximized: false })
+  assert.equal(storage.getItem('dsh.sideask.history.v1'), null, 'geometry never touches conversation ownership or content')
+  // Maximize has no API side effects. The browser computes the rectangle from
+  // DSH's document viewport, and the controller stores only the maximized flag.
+  const normalAtMaximize = { x: 212, y: 114, width: 690, height: 579 }
+  controller.toggleWindowMaximized(normalAtMaximize)
+  assert.equal(controller.getSnapshot().windowMaximized, true)
+  assert.deepEqual(plain(controller.getWindowState().bounds), normalAtMaximize)
+  controller.toggleHistory()
+  assert.equal(controller.getSnapshot().windowMaximized, true, 'history layout changes do not exit maximize')
+  controller.toggleHistory()
+  controller.setWindowPosition({ x: 240, y: 150 })
+  assert.equal(controller.getSnapshot().windowMaximized, true, 'dragging at an edge cannot silently unmaximize')
+  const beforeRestore = controller.getWindowState().bounds
+  controller.toggleWindowMaximized()
+  assert.equal(controller.getSnapshot().windowMaximized, false)
+  assert.deepEqual(plain(controller.getWindowState().bounds), plain(beforeRestore), 'Restore brings back the captured normal dimensions and position')
+  const saved = JSON.parse(storage.getItem('dsh.sideask.preferences.v1'))
+  assert.equal(saved.version, 1)
+  assert.equal(saved.windowMaximized, false)
+  assert.deepEqual(saved.windowSize, { x: 212, y: 114, width: 690, height: 579 })
+  const reopened = harness({ storage, timers })
+  assert.equal(reopened.controller.getSnapshot().open, false, 'geometry alone does not open or retain anything')
+  assert.deepEqual(plain(reopened.controller.getWindowState().bounds), { x: 212, y: 114, width: 690, height: 579 })
+  assert.equal(reopened.state.calls.length, 0)
+  reopened.controller.openWithQuote('source-A', '新的问题')
+  assert.equal(reopened.controller.getSnapshot().open, true)
+  assert.deepEqual(plain(reopened.controller.getWindowState().bounds), { x: 212, y: 114, width: 690, height: 579 })
+})
+
+test('maximized preference survives hide/reopen and restore after a reopen; legacy position-only preference stays compatible', () => {
+  const storage = createMemoryStorage({ 'dsh.sideask.preferences.v1': JSON.stringify({ version: 1, windowPosition: { x: 310, y: 180 } }) })
+  const { controller } = harness({ storage })
+  assert.deepEqual(plain(controller.getWindowState()), { bounds: null, position: { x: 310, y: 180 }, maximized: false }, 'v0.3 position-only input is migrated without inventing a user size')
+  controller.openWithQuote('source-A', '摘录')
+  controller.toggleWindowMaximized({ x: 300, y: 128, width: 744, height: 606 })
+  controller.close()
+  assert.equal(controller.getSnapshot().windowMaximized, true)
+  controller.toggle()
+  assert.equal(controller.getSnapshot().open, true)
+  assert.equal(controller.getSnapshot().windowMaximized, true)
+  assert.deepEqual(plain(controller.getWindowState().bounds), { x: 300, y: 128, width: 744, height: 606 })
+  controller.dispose()
+  const reloaded = harness({ storage })
+  assert.equal(reloaded.controller.getSnapshot().windowMaximized, true)
+  assert.deepEqual(plain(reloaded.controller.getWindowState().bounds), { x: 300, y: 128, width: 744, height: 606 })
+  reloaded.controller.toggle()
+  assert.equal(reloaded.controller.getSnapshot().open, true)
+  assert.equal(reloaded.controller.getSnapshot().windowMaximized, true, 'reopen preserves the maximized preference')
+  reloaded.controller.toggleWindowMaximized()
+  assert.equal(reloaded.controller.getSnapshot().windowMaximized, false)
+  assert.deepEqual(plain(reloaded.controller.getWindowState().bounds), { x: 300, y: 128, width: 744, height: 606 })
+  reloaded.controller.toggleWindowMaximized({ x: 300, y: 128, width: 744, height: 606 })
+  reloaded.controller.dispose()
+  const stillMax = harness({ storage })
+  stillMax.controller.toggle()
+  assert.equal(stillMax.controller.getSnapshot().windowMaximized, true)
+  stillMax.controller.close()
+  assert.equal(stillMax.controller.getSnapshot().windowMaximized, true, 'closing does not reset geometry')
+})
+
+test('the header close cue delays only the hide; final state is complete and other close paths abort cleanly', async () => {
+  const timers = manualClock()
+  const { controller, state } = harness({ timers })
+  controller.openWithQuote('source-A', '摘录')
+  controller.setDraft('发送中的草稿')
+  controller.beginClose()
+  assert.equal(controller.getSnapshot().open, true, 'still visible while shrinking')
+  assert.equal(controller.getSnapshot().closing, true)
+  assert.deepEqual(Array.from(timers.pending.values()).map(task => task.ms), [320])
+  controller.beginClose()
+  assert.equal(timers.pending.size, 1, 'repeat Close is inert; there is one timer')
+  const hide = Array.from(timers.pending.keys())[0]
+  timers.fire(hide)
+  assert.equal(controller.getSnapshot().open, false)
+  assert.equal(controller.getSnapshot().closing, false)
+  assert.equal(controller.getSnapshot().view.draft, '发送中的草稿', 'header Close still preserves the unsent draft')
+  controller.toggle()
+  assert.equal(controller.getSnapshot().open, true, 'shortcut can reopen after the completed close cue')
+  // Toggle/launcher hide immediately; neither schedules the visual cue.
+  controller.toggle()
+  assert.equal(controller.getSnapshot().open, false)
+  assert.equal(controller.getSnapshot().closing, false)
+  assert.equal(timers.pending.size, 0)
+  controller.openWithQuote('source-A', 'again')
+  controller.dismiss()
+  assert.equal(controller.getSnapshot().open, false)
+  assert.equal(timers.pending.size, 0)
+  // Closing during an in-flight send keeps the reference until acceptance.
+  controller.openWithQuote('source-A', '摘录')
+  controller.setDraft('正在发送')
+  const gate = deferred()
+  state.promptGate = gate
+  const sending = controller.sendDraft()
+  await flush()
+  assert.equal(state.prompts.length, 1)
+  controller.beginClose()
+  timers.fire(Array.from(timers.pending.keys())[0])
+  assert.equal(controller.getSnapshot().open, false)
+  assert.equal(state.releases.length, 0, 'visual hide does not abort an accepted-in-flight send')
+  gate.resolve()
+  await sending
+  assert.equal(state.releases.length, 1)
+  assert.equal(controller.getSnapshot().view.firstSent, true)
+})
+
+test('reopen, launcher and dispose interrupt or finish a pending exit without a stale timer hiding the next open', () => {
+  const timers = manualClock()
+  const { controller } = harness({ timers })
+  controller.openWithQuote('source-A', '第一问')
+  controller.beginClose()
+  controller.toggle()
+  assert.equal(controller.getSnapshot().open, true)
+  assert.equal(controller.getSnapshot().closing, false)
+  assert.equal(timers.pending.size, 0, 'toggle cancels the pending exit')
+  controller.close()
+  assert.equal(controller.getSnapshot().open, false, 'immediate close overrides the pending exit')
+  assert.equal(timers.pending.size, 0, 'no stale tick remains after the immediate close')
+  controller.toggle()
+  controller.beginClose()
+  controller.showFromLauncher()
+  assert.equal(controller.getSnapshot().open, true)
+  assert.equal(controller.getSnapshot().closing, false)
+  assert.equal(timers.pending.size, 0, 'footer tap during the cue cancels instead of hiding')
+  controller.showFromLauncher()
+  assert.equal(controller.getSnapshot().open, false, 'footer tap otherwise keeps its existing toggle behavior')
+  controller.toggle()
+  controller.beginClose()
+  controller.dispose()
+  assert.equal(timers.pending.size, 0, 'dispose clears the visual-close timer')
+})
+
 function proseEvent(seq, kind, text, extra = {}) {
   if (kind === 'user') {
     return { type: 'event', event: { seq, type: 'user/message', surfaceOp: 'append', data: { role: 'user', source: extra.source ?? { kind: 'user' }, content: [{ type: 'text', text }] } } }

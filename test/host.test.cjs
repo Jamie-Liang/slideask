@@ -51,10 +51,18 @@ test('Host activation fails loudly instead of registering a missing or unrelated
   const host = await import(hostUrl)
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'sideask-host-bad-'))
   try {
-    const notDirectory = path.join(temp, 'a-file')
+    const notDirectory = path.join(temp, 'dsh-sideask-workspace')
     fs.writeFileSync(notDirectory, 'occupied')
     let calls = 0
-    await assert.rejects(host.apply({ workspaceRegistry: { async create() { calls += 1 } } }), error => ['ENOTDIR', 'EEXIST', 'EPERM'].includes(error.code))
-    assert.equal(calls, 0, 'never calls registry.create for a directory that could not be created')
+    const previous = process.env.DSH_HOME
+    process.env.DSH_HOME = temp
+    try {
+      await assert.rejects(host.apply({ workspaceRegistry: { async create() { calls += 1 } } }), error => ['ENOTDIR', 'EEXIST', 'EPERM'].includes(error.code))
+      assert.equal(calls, 0, 'never calls registry.create for a directory that could not be created')
+      assert.equal(fs.readFileSync(notDirectory, 'utf8'), 'occupied', 'does not clobber a file occupying the target path')
+    } finally {
+      if (previous === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = previous
+    }
   } finally { fs.rmSync(temp, { recursive: true, force: true }) }
 })

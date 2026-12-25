@@ -5,11 +5,12 @@ const { loadClient, createMemoryStorage } = require('./load-client.cjs')
 function plain(value) { return JSON.parse(JSON.stringify(value)) }
 
 /** Verify the outward registration contract against observed DSH slot/shortcut services. */
-test('apply registers only the quote action, the in-window overlay, footer and shortcut; no native sidebar or main panel', () => {
+test('apply registers only the quote action, the in-window overlay, footer and shortcut; no native sidebar or main panel', async () => {
   const appended = []
   const fakeStyle = { setAttribute() {}, textContent: '', remove() { appended.pop() } }
   const document = { head: { appendChild(node) { appended.push(node) } }, createElement() { return fakeStyle } }
   const plugin = loadClient({ window: { localStorage: createMemoryStorage({}), setTimeout, clearTimeout }, document })
+  assert.deepEqual(Array.from(plugin.__loadedChunks()), [], 'registering the thin browser entry does not execute feature code')
   const registrations = []
   const disposers = []
   const shortcut = { def: null }
@@ -35,7 +36,9 @@ test('apply registers only the quote action, the in-window overlay, footer and s
     remote: { session: {}, models: { catalog: async () => ({ ok: true, value: { default: null, groups: [] } }) } },
     workspaces: { list: { getSnapshot: () => ({ items: [], phase: 'ready' }), subscribe: () => () => {} } },
   }
-  plugin.apply(ctx)
+  await plugin.apply(ctx)
+  assert.ok(plugin.__loadedChunks().includes('client.plugin.js'), 'the entry loads the implementation lazily on apply')
+  assert.equal(plugin.__loadedChunks().includes('client.styles.js'), true)
   assert.equal(appended.length, 1)
   assert.equal(appended[0].textContent.includes('.sa-window'), true)
   assert.equal(shortcut.def.id, 'sideask.toggle')
